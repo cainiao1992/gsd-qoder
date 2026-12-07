@@ -62,14 +62,17 @@ async function promptEdition() {
     const num = `${C.cyan}${i + 1}${C.reset}`;
     console.log(`    ${num}) ${ed.label.padEnd(36)} → ~/${ed.dir}`);
   });
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const answer = (await rl.question(`\n  ${C.cyan}Enter choice [1]:${C.reset} `)).trim();
-    const idx = answer === '' ? 0 : parseInt(answer, 10) - 1;
-    rl.close();
-    if (idx >= 0 && idx < EDITIONS.length) {
-      return path.join(home, EDITIONS[idx].dir);
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const answer = (await rl.question(`\n  ${C.cyan}Enter choice [1]:${C.reset} `)).trim();
+      const idx = answer === '' ? 0 : parseInt(answer, 10) - 1;
+      if (idx >= 0 && idx < EDITIONS.length) {
+        return path.join(home, EDITIONS[idx].dir);
+      }
+      console.log(`${WARN} Invalid choice. Please enter 1 or 2.`);
     }
-    console.log(`${WARN} Invalid choice. Please enter 1 or 2.`);
+  } finally {
+    rl.close();
   }
   return path.join(home, EDITIONS[0].dir);
 }
@@ -162,13 +165,25 @@ function atomicWrite(filePath, content) {
 
 // ── Manifest helpers ────────────────────────────────────────────────────────
 
-/** Read manifest { files: [{ path, sha256 }] }, or null if absent/unparseable. */
+/**
+ * Read manifest { files: [{ path, sha256 }] }, or null if absent.
+ * A present-but-corrupted manifest throws: treating it as absent would
+ * silently disable the user-modified file protection.
+ */
 function readManifest(root) {
+  const manifestPath = path.join(root, MANIFEST_NAME);
+  let raw;
   try {
-    const parsed = JSON.parse(fs.readFileSync(path.join(root, MANIFEST_NAME), 'utf8'));
-    return { files: Array.isArray(parsed.files) ? parsed.files : [] };
-  } catch {
+    raw = fs.readFileSync(manifestPath, 'utf8');
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
     return null;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    return { files: Array.isArray(parsed.files) ? parsed.files : [] };
+  } catch (err) {
+    throw new Error(`${manifestPath} is not valid JSON: ${err.message}`);
   }
 }
 
@@ -211,12 +226,24 @@ function pruneEmptyDirs(root, filePaths) {
 
 const SETTINGS_NAME = 'settings.json';
 
-/** Read and parse settings.json, or return {} if absent/unparseable. */
+/**
+ * Read and parse settings.json, or return {} if absent.
+ * A present-but-corrupted file throws: callers must never clobber a
+ * settings.json they could not parse.
+ */
 function readSettings(root) {
+  const settingsPath = path.join(root, SETTINGS_NAME);
+  let raw;
   try {
-    return JSON.parse(fs.readFileSync(path.join(root, SETTINGS_NAME), 'utf8'));
-  } catch {
+    raw = fs.readFileSync(settingsPath, 'utf8');
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
     return {};
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`${settingsPath} is not valid JSON: ${err.message}`);
   }
 }
 
@@ -233,7 +260,8 @@ function mergeHooksIntoSettings(settings, gsdHooks) {
         (g) => (g.matcher || '') === (group.matcher || '')
       );
       if (existing) {
-        const existingCmds = new Set((existing.hooks || []).map((h) => h.command));
+        existing.hooks = existing.hooks || [];
+        const existingCmds = new Set(existing.hooks.map((h) => h.command));
         for (const h of group.hooks) {
           if (!existingCmds.has(h.command)) existing.hooks.push(h);
         }
@@ -246,15 +274,19 @@ function mergeHooksIntoSettings(settings, gsdHooks) {
   return settings;
 }
 
-/** Remove hook entries whose commands reference the given root path. */
-function removeGsdHooksFromSettings(settings, root) {
+/**
+ * Remove hook entries whose commands reference one of the given script paths.
+ * Matching the exact installed paths (not a substring of the config root)
+ * keeps user-owned hooks under the same root untouched.
+ */
+function removeGsdHooksFromSettings(settings, scriptPaths) {
   const hooks = settings.hooks;
   if (!hooks) return settings;
   for (const event of Object.keys(hooks)) {
     hooks[event] = (hooks[event] || [])
       .map((group) => {
         const remaining = (group.hooks || []).filter(
-          (h) => !(h.command || '').includes(root)
+          (h) => !scriptPaths.some((p) => (h.command || '').includes(p))
         );
         return remaining.length > 0 ? { ...group, hooks: remaining } : null;
       })
@@ -284,7 +316,18 @@ async function cmdInstall({ root, force }) {
     ...projection.buildGsdCoreArtifacts({ coreRoot: ctx.coreRoot }),
     projection.buildRuntimeMarkerArtifact(),
   ];
-  const prev = readManifest(root);
+  let prev = null;
+  try {
+    prev = readManifest(root);
+  } catch (err) {
+    if (!force) {
+      console.error(`${FAIL} ${err.message}`);
+      console.error(`    Change protection needs a readable manifest. Re-run with --force to reinstall anyway.`);
+      return 1;
+    }
+    console.log(`${WARN} ${err.message}`);
+    console.log(`${WARN} Proceeding without change protection (--force).`);
+  }
   const prevHash = prev ? new Map(prev.files.map((f) => [f.path, f.sha256])) : new Map();
 
   const entries = [];
@@ -346,7 +389,14 @@ async function cmdInstall({ root, force }) {
 /** uninstall — delete every tracked file (missing is fine) then the manifest. */
 function cmdUninstall({ root }) {
   console.log(`${C.cyan}gsd-qoder uninstall${C.reset} → ${root}`);
-  const manifest = readManifest(root);
+  let manifest;
+  try {
+    manifest = readManifest(root);
+  } catch (err) {
+    console.error(`${FAIL} ${err.message}`);
+    console.error(`    Fix or delete the manifest manually, then re-run uninstall.`);
+    return 1;
+  }
   if (!manifest || manifest.files.length === 0) {
     console.log(`${WARN} No manifest found — nothing to uninstall.`);
     return 0;
@@ -372,10 +422,22 @@ function cmdUninstall({ root }) {
     console.log(`${OK} Pruned ${pruned} empty director${pruned === 1 ? 'y' : 'ies'}.`);
   }
 
-  // Clean GSD hooks from settings.json
+  // Clean GSD hooks from settings.json — match the exact script paths this
+  // install recorded, so user hooks living under the same root survive.
   const settingsPath = path.join(root, SETTINGS_NAME);
   if (fs.existsSync(settingsPath)) {
-    const cleaned = removeGsdHooksFromSettings(readSettings(root), root);
+    let settings;
+    try {
+      settings = readSettings(root);
+    } catch (err) {
+      console.log(`${WARN} ${err.message}`);
+      console.log(`    Left ${SETTINGS_NAME} untouched — remove GSD hook entries manually.`);
+      return 0;
+    }
+    const hookScripts = manifest.files
+      .map((f) => f.path)
+      .filter((p) => p.startsWith(path.join(root, 'hooks') + path.sep));
+    const cleaned = removeGsdHooksFromSettings(settings, hookScripts);
     atomicWrite(settingsPath, JSON.stringify(cleaned, null, 2) + '\n');
     console.log(`${OK} Cleaned hooks from ${SETTINGS_NAME}`);
   }
