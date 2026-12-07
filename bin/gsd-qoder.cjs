@@ -277,7 +277,12 @@ async function cmdInstall({ root, force }) {
 
   const artifacts = [
     ...projection.buildProjectedArtifacts({ coreRoot: ctx.coreRoot }),
+    ...projection.buildCommandArtifacts({ coreRoot: ctx.coreRoot }),
     ...projection.buildHookArtifacts({ coreRoot: ctx.coreRoot }),
+    // The engine must ship with the projection: every projected skill resolves
+    // `gsd_run` to <configDir>/gsd-core/bin/gsd-tools.cjs before any fallback.
+    ...projection.buildGsdCoreArtifacts({ coreRoot: ctx.coreRoot }),
+    projection.buildRuntimeMarkerArtifact(),
   ];
   const prev = readManifest(root);
   const prevHash = prev ? new Map(prev.files.map((f) => [f.path, f.sha256])) : new Map();
@@ -308,10 +313,19 @@ async function cmdInstall({ root, force }) {
 
   const agentCount = artifacts.filter((a) => a.relativePath.startsWith('agents/')).length;
   const skillCount = artifacts.filter((a) => a.relativePath.startsWith('skills/')).length;
-  const hookCount = artifacts.filter((a) => a.relativePath.startsWith('hooks/')).length;
+  const commandCount = artifacts.filter((a) => a.relativePath.startsWith('commands/')).length;
+  const hookCount = artifacts.filter((a) => /^hooks\/[^/]+$/.test(a.relativePath)).length;
+  const hookLibCount = artifacts.filter((a) => a.relativePath.startsWith('hooks/lib/')).length;
+  const engineCount = artifacts.filter(
+    (a) => a.relativePath.startsWith('gsd-core/') && a.relativePath !== projection.RUNTIME_MARKER_RELATIVE_PATH
+  ).length;
   if (agentCount) console.log(`${OK} Projected ${agentCount} agent${agentCount === 1 ? '' : 's'}`);
   if (skillCount) console.log(`${OK} Projected ${skillCount} skill${skillCount === 1 ? '' : 's'}`);
-  if (hookCount) console.log(`${OK} Projected ${hookCount} hook script${hookCount === 1 ? '' : 's'}`);
+  if (commandCount) console.log(`${OK} Projected ${commandCount} command${commandCount === 1 ? '' : 's'}`);
+  if (hookCount) console.log(`${OK} Projected ${hookCount} hook script${hookCount === 1 ? '' : 's'} + ${hookLibCount} lib helper${hookLibCount === 1 ? '' : 's'}`);
+  if (engineCount) {
+    console.log(`${OK} Bundled gsd-core engine (${engineCount} files, runtime marker "${projection.RUNTIME_MARKER_VALUE}")`);
+  }
 
   writeManifest(root, entries);
   console.log(`${OK} Manifest written (${entries.length} file${entries.length === 1 ? '' : 's'})`);
@@ -389,8 +403,15 @@ async function cmdInstallPlugin({ root }) {
 
   const agentCount = artifacts.filter((a) => a.relativePath.startsWith('agents/')).length;
   const skillCount = artifacts.filter((a) => a.relativePath.startsWith('skills/')).length;
+  const commandCount = artifacts.filter((a) => a.relativePath.startsWith('commands/')).length;
   const hookCount = artifacts.filter((a) => a.relativePath.startsWith('hooks/')).length;
-  console.log(`${OK} Generated plugin: ${agentCount} agents, ${skillCount} skills, ${hookCount} hook files`);
+  const engineCount = artifacts.filter(
+    (a) => a.relativePath.startsWith('gsd-core/') && a.relativePath !== projection.RUNTIME_MARKER_RELATIVE_PATH
+  ).length;
+  console.log(
+    `${OK} Generated plugin: ${agentCount} agents, ${skillCount} skills, ` +
+    `${commandCount} commands, ${hookCount} hook files, ${engineCount} engine files`
+  );
 
   try {
     execFileSync(binary, ['plugins', 'uninstall', 'gsd-qoder', '--scope', 'user'], { stdio: 'ignore' });
@@ -453,6 +474,79 @@ function cmdDoctor() {
     return 1;
   }
   console.log(`${OK} Protocol v${proto}, profile "${ctx.profile}"`);
+
+  // Report the negotiated dispatch values, not the declared ones: an
+  // `undocumented` sub-field fail-closes, and that is what workflows will see.
+  const d = ctx.negotiation.effective.dispatch || {};
+  const flattened = typeof ctx.SDK.shouldFlattenDispatch === 'function'
+    ? ctx.SDK.shouldFlattenDispatch(d)
+    : true;
+  // Labelled "negotiated" on purpose: this is the descriptor ∩ engine result.
+  // The isolation the engine actually applies at dispatch time comes from its
+  // own runtime registry, not from here.
+  console.log(
+    `${OK} Dispatch (negotiated): ${d.namedDispatch ? 'named' : 'unnamed'}, ` +
+    `depth ${d.maxDepth}, background ${d.background ? 'on' : 'off'}, ` +
+    `isolation ${d.isolation}, concurrency ${d.maxConcurrency}` +
+    (flattened ? ' — GSD runs inline (flattened)' : ' — GSD may dispatch background agents')
+  );
+
+  // Projection integrity: every hook command that install would wire into
+  // settings.json must resolve to a file the projection actually writes. Both
+  // sides derive from hooks.json, so this catches ordering/regression bugs rather
+  // than upstream drift — skipped scripts are reported separately below.
+  const artifacts = [
+    ...projection.buildProjectedArtifacts({ coreRoot }),
+    ...projection.buildCommandArtifacts({ coreRoot }),
+    ...projection.buildHookArtifacts({ coreRoot }),
+  ];
+  const produced = new Set(artifacts.map((a) => a.relativePath));
+  const hooksConfig = projection.buildHooksConfig({ coreRoot, targetRoot: coreRoot });
+  const dangling = [];
+  for (const [event, groups] of Object.entries(hooksConfig)) {
+    for (const group of groups) {
+      for (const hook of group.hooks || []) {
+        const match = /hooks\/([A-Za-z0-9._-]+\.(?:c?js|mjs|sh))/.exec(hook.command || '');
+        if (match && !produced.has(`hooks/${match[1]}`)) dangling.push(`${event} → ${match[1]}`);
+      }
+    }
+  }
+  if (dangling.length > 0) {
+    for (const item of dangling) console.error(`${FAIL} Dangling hook: ${item}`);
+    console.error(`    hooks.json references scripts the projection did not emit.`);
+    console.error(`    This is a bug in src/projection.cjs, not an upstream drift.`);
+    return 1;
+  }
+
+  // Upstream visibility: say which hooks were discovered and which were skipped,
+  // so a gsd-core update that adds an unusable hook is a warning, not a mystery.
+  const { scripts, skipped } = projection.discoverHookScripts({ coreRoot });
+  const entryCount = scripts.filter((rel) => !rel.includes('/')).length;
+  for (const item of skipped) {
+    console.log(`${WARN} Skipped hook ${item.file}: ${item.reason}`);
+  }
+  console.log(`${OK} Hook discovery: ${entryCount} shipped, ${skipped.length} skipped from hooks.json`);
+
+  // The engine must be present and self-identifying: projected skills resolve
+  // gsd_run into <configDir>/gsd-core/, and the marker is what keeps the engine
+  // from misresolving its runtime to claude.
+  const engineEntry = path.join(coreRoot, 'gsd-core', 'bin', 'gsd-tools.cjs');
+  if (!fs.existsSync(engineEntry)) {
+    console.error(`${FAIL} gsd-core engine missing: ${engineEntry}`);
+    console.error(`    Cannot bundle the engine; every projected skill would fail to resolve gsd_run.`);
+    return 1;
+  }
+  console.log(`${OK} Engine: gsd-tools.cjs present, runtime marker "${projection.RUNTIME_MARKER_VALUE}"`);
+
+  const count = (prefix, flatOnly = false) =>
+    artifacts.filter((a) => (flatOnly
+      ? new RegExp(`^${prefix}[^/]+$`).test(a.relativePath)
+      : a.relativePath.startsWith(prefix))).length;
+  console.log(
+    `${OK} Projection: ${count('agents/')} agents, ${count('skills/')} skills, ` +
+    `${count('commands/')} commands, ${count('hooks/', true)} hooks ` +
+    `(+${count('hooks/lib/')} lib helpers)`
+  );
   console.log(`${OK} Healthy.`);
   return 0;
 }

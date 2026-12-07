@@ -4,19 +4,17 @@
  * plugin.cjs — Qoder Plugin artifact builder.
  *
  * Produces the artifact set for a self-contained Qoder Plugin directory
- * (.qoder-plugin/plugin.json, agents/, skills/, hooks/, gsd-core/). Reuses
- * the text conversion and hook-script projection from projection.cjs; adds
- * the plugin manifest, wrapped hooks.json with ${QODER_PLUGIN_ROOT} paths,
- * and bundles the gsd-core runtime directory so skill/agent references
- * resolve within the plugin root.
+ * (.qoder-plugin/plugin.json, agents/, skills/, commands/, hooks/, gsd-core/).
+ * Reuses the text conversion and hook-script projection from projection.cjs;
+ * adds the plugin manifest, wrapped hooks.json with ${QODER_PLUGIN_ROOT} paths,
+ * and bundles the gsd-core runtime directory so skill/agent references resolve
+ * within the plugin root.
  */
 const fs = require('node:fs');
 const path = require('node:path');
 
 const projection = require('./projection.cjs');
 
-const EXCLUDED_HOOK_COMMANDS = /gsd-check-update/;
-const TEXT_EXTENSIONS = new Set(['.md', '.cjs', '.js', '.json', '.sh', '.txt', '.yaml', '.yml']);
 
 /**
  * Replace config-dir gsd-core path references with ${QODER_PLUGIN_ROOT}/gsd-core/
@@ -68,12 +66,17 @@ function buildPluginHooksJson({ coreRoot }) {
   const sourceHooks = raw.hooks || {};
   const result = {};
 
+  // Same source of truth as the projection: keep only entries whose script is
+  // actually bundled, so the plugin's hooks.json cannot point at a missing file.
+  const shipped = new Set(projection.discoverHookScripts({ coreRoot }).scripts);
+
   for (const [event, groups] of Object.entries(sourceHooks)) {
     const filtered = [];
     for (const group of groups) {
-      const hooks = (group.hooks || []).filter(
-        (h) => !EXCLUDED_HOOK_COMMANDS.test(h.command || '')
-      );
+      const hooks = (group.hooks || []).filter((h) => {
+        const match = /hooks\/([A-Za-z0-9._-]+\.(?:c?js|mjs|sh))/.exec(h.command || '');
+        return !match || shipped.has(match[1]);
+      });
       if (hooks.length === 0) continue;
       const entry = {
         hooks: hooks.map((h) => ({
@@ -95,41 +98,14 @@ function buildPluginHooksJson({ coreRoot }) {
 }
 
 /**
- * Recursively bundle the gsd-core/ runtime directory (references, workflows,
- * bin, contexts, templates) into plugin artifacts. All text files receive the
- * full Claude → Qoder conversion — this is intentional: source files contain
- * runtime-read references like ${CLAUDE_CONFIG_DIR:-$HOME/.claude} that MUST
- * become QODER_CONFIG_DIR / .qoder for the projected plugin to resolve the
- * correct config dir at runtime. Non-text files are skipped to avoid
- * corrupting future binary resources.
+ * Bundle the gsd-core/ runtime directory for the plugin, rewriting config-dir
+ * paths to ${QODER_PLUGIN_ROOT} so the engine resolves inside the plugin root.
+ * The walk itself lives in projection.cjs, shared with the traditional install.
  * @param {{ coreRoot: string }} opts
  * @returns {Array<{ relativePath: string, content: string }>}
  */
 function buildGsdCoreArtifacts({ coreRoot }) {
-  const gsdCoreDir = path.join(coreRoot, 'gsd-core');
-  if (!fs.existsSync(gsdCoreDir)) return [];
-  const artifacts = [];
-  const walk = (dir) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(full);
-        continue;
-      }
-      const ext = path.extname(entry.name).toLowerCase();
-      if (!TEXT_EXTENSIONS.has(ext)) continue;
-      const raw = fs.readFileSync(full, 'utf8');
-      const content = convertToPluginPaths(
-        projection.convertClaudeToQoderMarkdown(raw)
-      );
-      artifacts.push({
-        relativePath: path.join('gsd-core', path.relative(gsdCoreDir, full)),
-        content,
-      });
-    }
-  };
-  walk(gsdCoreDir);
-  return artifacts;
+  return projection.buildGsdCoreArtifacts({ coreRoot, transform: convertToPluginPaths });
 }
 
 /**
@@ -138,7 +114,10 @@ function buildGsdCoreArtifacts({ coreRoot }) {
  * @returns {Array<{ relativePath: string, content: string }>}
  */
 function buildPluginArtifacts({ coreRoot, version }) {
-  const projected = projection.buildProjectedArtifacts({ coreRoot });
+  const projected = [
+    ...projection.buildProjectedArtifacts({ coreRoot }),
+    ...projection.buildCommandArtifacts({ coreRoot }),
+  ];
   const withPluginPaths = projected.map((art) => ({
     relativePath: art.relativePath,
     content: convertToPluginPaths(art.content),
@@ -149,6 +128,10 @@ function buildPluginArtifacts({ coreRoot, version }) {
     ...projection.buildHookArtifacts({ coreRoot }),
     buildPluginHooksJson({ coreRoot }),
     ...buildGsdCoreArtifacts({ coreRoot }),
+    // Last so it wins any collision: the plugin must self-identify as `qoder`,
+    // otherwise the bundled engine resolves its runtime to `claude` and reports
+    // harness-worktree isolation the host cannot honour.
+    projection.buildRuntimeMarkerArtifact(),
   ];
 }
 
