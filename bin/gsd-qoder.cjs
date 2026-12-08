@@ -19,7 +19,7 @@ const { execFileSync } = require('node:child_process');
 
 const eos = require('../src/eos.cjs'); // initialize, resolveCoreRoot
 const projection = require('../src/projection.cjs'); // buildProjectedArtifacts
-const plugin = require('../src/plugin.cjs'); // buildPluginArtifacts
+const plugin = require('../src/plugin.cjs'); // buildMarketplaceArtifacts
 
 /** Build the descriptor object from the EoS context. */
 function descriptorOf(ctx) {
@@ -445,10 +445,100 @@ function cmdUninstall({ root }) {
   return 0;
 }
 
-/** install --plugin — generate a Qoder Plugin and install it at user scope. */
-async function cmdInstallPlugin({ root }) {
-  console.log(`${C.cyan}gsd-qoder install --plugin${C.reset}`);
+/** Staging directory (inside the config root) that holds the local marketplace. */
+const PLUGIN_STAGE_NAME = 'gsd-qoder-plugin';
 
+/** The staged marketplace root for this config dir. */
+function pluginStageDir(root) {
+  return path.join(root, PLUGIN_STAGE_NAME);
+}
+
+/** Env for child qodercli invocations: keep the resolved root in force. */
+function qoderEnv(root) {
+  return { ...process.env, QODER_CONFIG_DIR: root };
+}
+
+/** Run a qodercli subcommand, capturing output; returns { ok, output }. */
+function runQoder(binary, args, root) {
+  try {
+    const output = execFileSync(binary, args, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: qoderEnv(root),
+    });
+    return { ok: true, output };
+  } catch (err) {
+    const output = `${err.stdout || ''}${err.stderr || ''}` || String(err.message || err);
+    return { ok: false, output };
+  }
+}
+
+/** Write one artifact, restoring the exec bit Qoder preserves when copying. */
+function writeArtifact(target, artifact) {
+  atomicWrite(target, artifact.content);
+  if (artifact.relativePath.endsWith('.sh') || /(^|\/)bin\/gsd_run$/.test(artifact.relativePath)) {
+    try {
+      fs.chmodSync(target, 0o755);
+    } catch {
+      // Windows has no chmod bits; the interpreter is invoked explicitly.
+    }
+  }
+}
+
+/** True when our local marketplace is registered in this config dir. */
+function isMarketplaceRegistered(root) {
+  try {
+    const known = JSON.parse(fs.readFileSync(path.join(root, 'plugins', 'known_marketplaces.json'), 'utf8'));
+    return Boolean(known && known[plugin.MARKETPLACE_NAME]);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Remove the marketplace registration. Removing a marketplace also uninstalls
+ * every plugin it provided, which is exactly the reset a reinstall needs.
+ */
+function removeMarketplace(binary, root) {
+  if (!isMarketplaceRegistered(root)) return false;
+  return runQoder(binary, ['plugins', 'marketplace', 'remove', plugin.MARKETPLACE_NAME], root).ok;
+}
+
+/** The plugin id Qoder registers (`plugin@marketplace`). */
+function pluginId() {
+  return `${plugin.PLUGIN_NAME}@${plugin.MARKETPLACE_NAME}`;
+}
+
+/** Registry ids that a pre-marketplace gsd-qoder directory install left behind. */
+const LEGACY_PLUGIN_IDS = Object.freeze([`${plugin.PLUGIN_NAME}@local`]);
+
+/** True when a directory-install registry entry for gsd-qoder still exists. */
+function hasLegacyInstall(root) {
+  for (const name of ['installed_plugins_v2.json', 'installed_plugins.json']) {
+    let raw;
+    try {
+      raw = JSON.parse(fs.readFileSync(path.join(root, 'plugins', name), 'utf8'));
+    } catch {
+      continue;
+    }
+    const plugins = raw.plugins || raw;
+    for (const id of LEGACY_PLUGIN_IDS) {
+      const entry = plugins[id];
+      if (Array.isArray(entry) ? entry.length > 0 : Boolean(entry)) return true;
+    }
+  }
+  return false;
+}
+
+/** Remove the versioned plugin cache for our marketplace and the legacy local install. */
+function prunePluginCache(root) {
+  fs.rmSync(path.join(root, 'plugins', 'cache', plugin.MARKETPLACE_NAME), { recursive: true, force: true });
+  fs.rmSync(path.join(root, 'plugins', 'cache', 'local', plugin.PLUGIN_NAME), { recursive: true, force: true });
+}
+
+/** install --plugin — stage a local marketplace, then install it at user scope. */
+async function cmdInstallPlugin({ root }) {
+  console.log(`${C.cyan}gsd-qoder install --plugin${C.reset} → ${root}`);
   const binary = resolvePluginBinary(root);
 
   const ctx = eos.initialize();
@@ -456,50 +546,98 @@ async function cmdInstallPlugin({ root }) {
   console.log(`${OK} Handshake: protocol v${desc.protocolVersion} (core: ${ctx.coreRoot})`);
 
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
-  const artifacts = plugin.buildPluginArtifacts({ coreRoot: ctx.coreRoot, version: pkg.version });
+  const stage = pluginStageDir(root);
+  // Qoder runs the plugin from its versioned cache, not from the stage, so the
+  // projected content has to point there: this host does not substitute
+  // ${QODER_PLUGIN_ROOT} in skill/command/agent content.
+  const cacheRoot = plugin.pluginCacheRoot(root, pkg.version);
+  const artifacts = plugin.buildMarketplaceArtifacts({
+    coreRoot: ctx.coreRoot,
+    version: pkg.version,
+    cacheRoot,
+  });
 
-  const pluginDir = path.join(os.tmpdir(), `gsd-qoder-plugin-${process.pid}`);
-  for (const art of artifacts) {
-    atomicWrite(path.join(pluginDir, art.relativePath), art.content);
-  }
+  fs.rmSync(stage, { recursive: true, force: true });
+  for (const art of artifacts) writeArtifact(path.join(stage, art.relativePath), art);
 
-  const agentCount = artifacts.filter((a) => a.relativePath.startsWith('agents/')).length;
-  const skillCount = artifacts.filter((a) => a.relativePath.startsWith('skills/')).length;
-  const commandCount = artifacts.filter((a) => a.relativePath.startsWith('commands/')).length;
-  const hookCount = artifacts.filter((a) => a.relativePath.startsWith('hooks/')).length;
-  const engineCount = artifacts.filter(
-    (a) => a.relativePath.startsWith('gsd-core/') && a.relativePath !== projection.RUNTIME_MARKER_RELATIVE_PATH
-  ).length;
+  const count = (prefix) => artifacts.filter((a) => a.relativePath.includes(prefix)).length;
   console.log(
-    `${OK} Generated plugin: ${agentCount} agents, ${skillCount} skills, ` +
-    `${commandCount} commands, ${hookCount} hook files, ${engineCount} engine files`
+    `${OK} Generated plugin: ${count('/commands/')} commands, ${count('/skills/')} skills, ` +
+    `${count('/agents/')} agents, ${count('/hooks/')} hook files, ` +
+    `${count('/scripts/')} package scripts, ${count('/gsd-core/')} engine files`,
   );
 
-  try {
-    execFileSync(binary, ['plugins', 'uninstall', 'gsd-qoder', '--scope', 'user'], { stdio: 'ignore' });
-  } catch (_) { /* not previously installed */ }
+  const validation = runQoder(
+    binary,
+    ['plugins', 'validate', path.join(stage, plugin.PLUGIN_SOURCE_SUBDIR), '--strict'],
+    root,
+  );
+  if (!validation.ok) {
+    console.error(`${FAIL} Qoder rejected the generated plugin:`);
+    console.error(validation.output.trim());
+    return 1;
+  }
+  console.log(`${OK} Plugin validated by ${binary}`);
+
+  // A same-version reinstall is a no-op in Qoder's cache, so drop the old
+  // install first. A directory install made by a previous gsd-qoder has no
+  // marketplace but a registry entry; uninstall it before pruning its files.
+  const hadLegacy = hasLegacyInstall(root);
+  removeMarketplace(binary, root);
+  if (hadLegacy) {
+    runQoder(binary, ['plugins', 'uninstall', plugin.PLUGIN_NAME, '--scope', 'user'], root);
+  }
   prunePluginCache(root);
 
-  execFileSync(binary, ['plugins', 'install', pluginDir, '--scope', 'user'], { stdio: 'inherit' });
-  console.log(`${OK} Plugin installed (scope: user)`);
+  const added = runQoder(binary, ['plugins', 'marketplace', 'add', stage], root);
+  if (!added.ok) {
+    console.error(`${FAIL} Could not register the local marketplace:`);
+    console.error(added.output.trim());
+    return 1;
+  }
+  const installed = runQoder(binary, ['plugins', 'install', pluginId(), '--scope', 'user'], root);
+  if (!installed.ok) {
+    console.error(`${FAIL} Could not install the plugin:`);
+    console.error(installed.output.trim());
+    return 1;
+  }
 
-  fs.rmSync(pluginDir, { recursive: true, force: true });
+  // Every content path was baked to this cache root; a different materialization
+  // path would leave them dangling, so assert it before claiming success.
+  if (fs.existsSync(path.join(cacheRoot, 'gsd-core', 'bin', 'gsd-tools.cjs'))) {
+    console.log(`${OK} Plugin cache: ${cacheRoot}`);
+  } else {
+    console.log(`${WARN} Plugin cache not found at ${cacheRoot} — baked content paths may not resolve.`);
+    console.log(`    Check \`${binary} plugins list --json\` for the real installPath, then re-run install --plugin.`);
+  }
+  console.log(`${OK} Plugin installed (scope: user, marketplace: ${plugin.MARKETPLACE_NAME})`);
+  console.log(`${OK} Run /plugins reload in Qoder (or start a new session).`);
   return 0;
 }
 
-/** Remove the gsd-qoder plugin cache directory entirely. */
-function prunePluginCache(root) {
-  const cacheBase = path.join(root, 'plugins', 'cache', 'local', 'gsd-qoder');
-  fs.rmSync(cacheBase, { recursive: true, force: true });
-}
-
-/** uninstall --plugin — delegate to qodercli plugins uninstall. */
+/** uninstall --plugin — drop the marketplace (which uninstalls its plugins) and the stage. */
 function cmdUninstallPlugin({ root }) {
-  console.log(`${C.cyan}gsd-qoder uninstall --plugin${C.reset}`);
+  console.log(`${C.cyan}gsd-qoder uninstall --plugin${C.reset} → ${root}`);
   const binary = resolvePluginBinary(root);
-  execFileSync(binary, ['plugins', 'uninstall', 'gsd-qoder', '--scope', 'user'], { stdio: 'inherit' });
+  const legacyCache = path.join(root, 'plugins', 'cache', 'local', plugin.PLUGIN_NAME);
+  const hadLegacy = fs.existsSync(legacyCache);
+
+  const removedMarketplace = removeMarketplace(binary, root);
+  // A directory install made by the previous gsd-qoder version has a registry
+  // entry but no marketplace; uninstall it through the CLI before pruning files.
+  if (hadLegacy) {
+    runQoder(binary, ['plugins', 'uninstall', plugin.PLUGIN_NAME, '--scope', 'user'], root);
+  }
   prunePluginCache(root);
-  console.log(`${OK} Plugin uninstalled.`);
+  fs.rmSync(pluginStageDir(root), { recursive: true, force: true });
+
+  if (removedMarketplace || hadLegacy) {
+    console.log(`${OK} Plugin uninstalled; marketplace and staged files removed.`);
+  } else if (isMarketplaceRegistered(root)) {
+    console.log(`${WARN} Marketplace "${plugin.MARKETPLACE_NAME}" is still registered — remove it manually.`);
+  } else {
+    console.log(`${WARN} No "${plugin.MARKETPLACE_NAME}" marketplace or legacy install found — staged files removed.`);
+  }
   return 0;
 }
 
@@ -674,5 +812,5 @@ if (require.main === module) {
 module.exports = {
   parseArgs, resolveRoot, resolveMode, resolvePluginBinary,
   sha256, atomicWrite, readManifest, writeManifest,
-  pruneEmptyDirs, main,
+  pruneEmptyDirs, pluginStageDir, pluginId, main,
 };

@@ -59,27 +59,28 @@ gsd-qoder uninstall
 
 ## Plugin mode
 
-As an alternative to the traditional file-projection install, `gsd-qoder` can package GSD as a [Qoder Plugin](https://docs.qoder.com/cli/plugins.md) and install it through the standard plugin lifecycle (`qodercli plugins install`). Plugins are self-contained directories managed by the Qoder CLI — no manifest tracking or settings.json merging needed. The generated plugin carries commands, agents, skills and hooks, and bundles the `gsd-core/` runtime so skill references resolve inside the plugin root (manifest at `.qoder-plugin/plugin.json`, per the [plugin reference](https://docs.qoder.com/cli/plugins-reference.md)).
+As an alternative to the traditional file-projection install, `gsd-qoder` packages GSD as a [Qoder Plugin](https://docs.qoder.com/cli/plugins.md) and installs it through a local marketplace — `qodercli plugins marketplace add` + `qodercli plugins install gsd-qoder@gsd-qoder-local`. Plugins are self-contained directories managed by the Qoder CLI — no manifest tracking or settings.json merging needed. The generated plugin carries commands, agents, skills and hooks, and bundles the `gsd-core/` runtime plus the package-root `scripts/` closure, so skill references and engine requires resolve inside the plugin cache (manifest at `.qoder-plugin/plugin.json`, marketplace manifest at `.qoder-plugin/marketplace.json`, per the [plugin reference](https://docs.qoder.com/cli/plugins-reference.md)).
 
 ```bash
-# Generate + install as a user-level plugin
+# Generate + install as a user-level plugin through a local marketplace
 gsd-qoder install --plugin
 
-# Uninstall the plugin
+# Uninstall the plugin (removes the marketplace, its plugins, and the cache)
 gsd-qoder uninstall --plugin
 ```
 
-Plugin mode requires `qodercli` (or `qoderclicn` for the China edition) on PATH. The plugin is always installed at `user` scope (globally available across all projects).
+Plugin mode requires `qodercli` (or `qoderclicn` for the China edition) on PATH. The plugin is always installed at `user` scope (globally available across all projects). Qoder materializes the marketplace source at `<config>/plugins/cache/gsd-qoder-local/gsd-qoder/<version>`.
 
-Two differences from the traditional install are worth knowing before choosing:
+Three differences from the traditional install are worth knowing before choosing:
 
 - **Names are plugin-namespaced.** Qoder registers plugin-provided agents and commands under the plugin name, so they surface as `/gsd-qoder:gsd-plan-phase` and `gsd-qoder:gsd-executor`, not `/gsd-plan-phase` and `gsd-executor`. Skills keep their bare names (`gsd-plan-phase`), and the runtime marker plus `hooks/hooks.json` are unaffected. Prose inside a GSD workflow that says "run `/gsd-execute-phase`" therefore does not match the registered name in plugin mode.
-- **The CLI owns the lifecycle.** No manifest and no `settings.json` merge: `qodercli plugins install <dir> --scope user` copies the tree into its plugin cache, and uninstall is the CLI's job.
+- **Content paths are baked to the plugin cache.** Qoder does not substitute `${QODER_PLUGIN_ROOT}` in skill/command/agent content, so the generator writes the resolved cache root into the projected shims (`_GSD_ENGINE_ROOT`) and ships `bin/gsd_run`, which Qoder puts on `PATH`. Without both, the shim falls through to a config dir the plugin does not populate and reports that `gsd-tools.cjs` was not found. Re-run `install --plugin` after changing `--root`.
+- **The CLI owns the lifecycle.** No manifest and no `settings.json` merge: removing the marketplace also uninstalls its plugins, and `uninstall --plugin` drops the staged marketplace and cache.
 
-The generated directory can be checked against Qoder's own validator before installing:
+The generated plugin can be checked against Qoder's own validator before installing:
 
 ```bash
-qodercli plugins validate <plugin-dir> --strict   # 0 errors, 0 warnings for a correct build
+qodercli plugins validate <config>/gsd-qoder-plugin/plugins/gsd-qoder --strict   # 0 errors, 0 warnings for a correct build
 ```
 
 ## Commands
