@@ -224,6 +224,7 @@ function retargetShimRuntimeRoot(artifact, cacheRoot) {
 function buildGsdCoreArtifacts({ coreRoot, pathPrefix = PLUGIN_PATH_PREFIX }) {
   return projection.buildGsdCoreArtifacts({
     coreRoot,
+    pathPrefix,
     transform: (content) => convertToPluginPaths(content, pathPrefix),
   });
 }
@@ -245,11 +246,11 @@ function buildGsdCoreArtifacts({ coreRoot, pathPrefix = PLUGIN_PATH_PREFIX }) {
 function buildPluginArtifacts({ coreRoot, version, cacheRoot }) {
   const pathPrefix = cacheRoot ? `${cacheRoot.replace(/\/$/, '')}/` : PLUGIN_PATH_PREFIX;
   const artifacts = [
-    ...projection.buildProjectedArtifacts({ coreRoot }),
-    ...projection.buildCommandArtifacts({ coreRoot }),
-    ...projection.buildHookArtifacts({ coreRoot }),
+    ...projection.buildProjectedArtifacts({ coreRoot, pathPrefix }),
+    ...projection.buildCommandArtifacts({ coreRoot, pathPrefix }),
+    ...projection.buildHookArtifacts({ coreRoot, pathPrefix }),
     buildPluginHooksJson({ coreRoot }),
-    ...buildGsdCoreArtifacts({ coreRoot, pathPrefix }),
+    ...buildGsdCoreArtifacts({ coreRoot, pathPrefix: cacheRoot ? `${cacheRoot.replace(/\/$/, '')}/` : PLUGIN_PATH_PREFIX }),
     // The host puts a plugin's bin/ on PATH; the engine shim's last resolution
     // branch needs a bare `gsd_run` there (see buildPluginBinArtifact).
     buildPluginBinArtifact(),

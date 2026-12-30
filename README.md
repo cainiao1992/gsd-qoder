@@ -146,7 +146,7 @@ Each GSD host-integration axis, the negotiated value, and the source it was deri
 
 1. Depends on `@opengsd/gsd-core` (installed automatically as a regular npm dependency).
 2. Reads GSD's source commands, agents, skills, and hooks from the gsd-core package.
-3. Applies Qoder-specific conversions (path rewrites, frontmatter sanitization, branding).
+3. Applies the gsd-core engine's conversion rules for the Qoder runtime (path and command rewrites, frontmatter sanitization, branding).
 4. Writes projected files to `~/.qoder/commands/` (flat `gsd-<name>.md` → `/gsd-<name>`), `~/.qoder/agents/`, `~/.qoder/skills/`, and `~/.qoder/hooks/` (the scripts `hooks.json` invokes, plus the `hooks/lib/` helpers they require — discovered, not listed).
    GSD command bodies use the `$ARGUMENTS` placeholder, which Qoder's docs do not mention. Verified against Qoder CLI 1.1.107 (inspecting the persisted session transcript, with model inference blocked): the placeholder is substituted locally before the prompt is sent, including multi-token arguments — `/gsd-plan-phase 3 --auto` reached the prompt as `3 --auto`. Bodies are therefore projected verbatim.
 5. Bundles the `gsd-core/` engine into `~/.qoder/gsd-core/`. Every projected skill opens with a `gsd_run` shim that resolves `<configDir>/gsd-core/bin/gsd-tools.cjs` first, so shipping agents and skills without the engine would leave every workflow unable to reach it.

@@ -307,13 +307,14 @@ async function cmdInstall({ root, force }) {
   const desc = descriptorOf(ctx);
   console.log(`${OK} Handshake: protocol v${desc.protocolVersion} (core: ${ctx.coreRoot})`);
 
+  const pathPrefix = projection.computePathPrefix({ coreRoot: ctx.coreRoot, root });
   const artifacts = [
-    ...projection.buildProjectedArtifacts({ coreRoot: ctx.coreRoot }),
-    ...projection.buildCommandArtifacts({ coreRoot: ctx.coreRoot }),
-    ...projection.buildHookArtifacts({ coreRoot: ctx.coreRoot }),
+    ...projection.buildProjectedArtifacts({ coreRoot: ctx.coreRoot, pathPrefix }),
+    ...projection.buildCommandArtifacts({ coreRoot: ctx.coreRoot, pathPrefix }),
+    ...projection.buildHookArtifacts({ coreRoot: ctx.coreRoot, pathPrefix }),
     // The engine must ship with the projection: every projected skill resolves
     // `gsd_run` to <configDir>/gsd-core/bin/gsd-tools.cjs before any fallback.
-    ...projection.buildGsdCoreArtifacts({ coreRoot: ctx.coreRoot }),
+    ...projection.buildGsdCoreArtifacts({ coreRoot: ctx.coreRoot, pathPrefix }),
     projection.buildRuntimeMarkerArtifact(),
   ];
   let prev = null;

@@ -3,48 +3,177 @@
 /**
  * gsd-qoder — artifact projection module.
  *
- * Reads GSD's source agents (<coreRoot>/agents/gsd-NAME.md) and skills
- * (<coreRoot>/skills/gsd-NAME/SKILL.md) from the installed @opengsd/gsd-core,
- * applies Qoder-specific conversions (Claude → Qoder), and returns an array of
+ * Reads GSD's source agents (<coreRoot>/agents/gsd-NAME.md), skills
+ * (<coreRoot>/skills/gsd-NAME/SKILL.md), commands, hooks and the bundled
+ * engine from the installed @opengsd/gsd-core, applies the engine's own
+ * conversion rules for the `qoder` runtime, and returns an array of
  * { relativePath, content } artifacts ready for the declarative adapter to write
  * under ~/.qoder/.
  *
- * Conversions are ported verbatim from the round-17 reviewed descriptor — do not
- * tweak the regexes without re-running the projection golden suite.
+ * Qoder is not a registered runtime in gsd-core's shipped capability registry,
+ * so this module registers a local descriptor at projection time (and injects
+ * the same descriptor into the bundled engine). Every path, branding, command
+ * form and attribution rewrite then comes from gsd-core's conversion module.
  */
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const { QODER_AXES } = require('./eos.cjs');
+
+/** Canonical runtime id and config directory name. */
+const RUNTIME = 'qoder';
+const DIR_NAME = '.qoder';
+const DEFAULT_PATH_PREFIX = '$HOME/.qoder/';
 
 /**
- * Rewrite a Claude-flavoured markdown body for Qoder.
- * Order matters: slash forms are replaced before bare forms so compound tokens
- * (e.g. `.claude/foo`) are not left half-rewritten.
+ * Local runtime descriptor, injected into both the in-process capability
+ * registry (so gsd-core's conversion functions resolve `qoder`) and the bundled
+ * engine copy. Mirrors the fields of a shipped runtime capability that the
+ * engine's runtime accessors and rewrite engine read.
  */
-function convertClaudeToQoderMarkdown(content) {
-  let converted = content;
-  // Hyphen-normalise /gsd:<commandName> → /gsd-<commandName>
-  converted = converted.replace(/\/gsd:([a-z0-9-]+)/gi, (_, commandName) => `/gsd-${commandName}`);
-  // Slash forms first (most specific)
-  converted = converted.replace(/\.claude\/skills\//g, '.qoder/skills/');
-  converted = converted.replace(/\.\/\.claude\//g, './.qoder/');
-  converted = converted.replace(/\.claude\//g, '.qoder/');
-  // Bare forms (no trailing slash) — after slash forms. Negative lookahead preserves compound tokens
-  converted = converted.replace(/\.\/\.claude(?![\w-])/g, './.qoder');
-  converted = converted.replace(/~\/\.claude(?![\w-])/g, '~/.qoder');
-  converted = converted.replace(/\$HOME\/\.claude(?![\w-])/g, '$HOME/.qoder');
-  // Quoted string literal form (JS hook scripts: path.join(homeDir, '.claude'))
-  converted = converted.replace(/'\.claude'/g, "'.qoder'");
-  // Env var name rewrite
+const QODER_RUNTIME_DESCRIPTOR = Object.freeze({
+  id: RUNTIME,
+  role: 'runtime',
+  version: '1.0.0',
+  title: 'Qoder',
+  description: 'Qoder (Alibaba) — Claude-shaped markdown agents/skills/commands; settings-json hooks.',
+  tier: 'community',
+  requires: [],
+  engines: { gsd: '>=1.6.0' },
+  runtime: {
+    configHome: {
+      kind: 'dot-home',
+      name: DIR_NAME,
+      env: ['QODER_CONFIG_DIR'],
+    },
+    localConfigDir: DIR_NAME,
+    configFormat: 'settings-json',
+    artifactLayout: {
+      global: [
+        {
+          kind: 'commands',
+          destSubpath: 'commands',
+          prefix: 'gsd-',
+          nesting: 'flat',
+          recursive: false,
+          converter: null,
+        },
+        {
+          kind: 'skills',
+          destSubpath: 'skills',
+          prefix: 'gsd-',
+          nesting: 'nested',
+          recursive: false,
+          converter: 'convertClaudeCommandToClaudeSkill',
+        },
+        {
+          kind: 'agents',
+          destSubpath: 'agents',
+          prefix: 'gsd-',
+          nesting: 'flat',
+          recursive: false,
+          converter: 'convertClaudeAgentToQwenAgent',
+        },
+      ],
+      local: [],
+    },
+    triggerPrecedence: ['skills', 'commands'],
+    commandStyle: 'slash-hyphen',
+    hooksSurface: 'settings-json',
+    hookEvents: 'claude',
+    sandboxTier: 'none',
+    supportTier: 2,
+    installSurface: 'settings-json',
+    writesSharedSettings: true,
+    permissionWriter: null,
+    extendedHookEvents: ['SubagentStop', 'Stop', 'PreCompact', 'SubagentStart'],
+    hostIntegration: QODER_AXES,
+    hostBehaviors: {
+      projectInstructionFile: 'AGENTS.md',
+      hyphenNameAgentBody: true,
+      brandingRewrites: {
+        'CLAUDE.md': 'AGENTS.md',
+        'Claude Code': 'Qoder',
+        '.claude/': '.qoder/',
+      },
+      contentRewriteProfile: 'branded-lookahead-own-derived',
+    },
+  },
+});
+
+// ── Engine module loading ───────────────────────────────────────────────────
+
+const engineCache = new Map();
+
+/** Resolve the installed @opengsd/gsd-core root when the caller did not pass one. */
+function defaultCoreRoot() {
+  return path.dirname(require.resolve('@opengsd/gsd-core/package.json'));
+}
+
+/**
+ * Load the gsd-core modules the projection reuses, from the installed dependency.
+ * Registers the local `qoder` descriptor in-process before the conversion module
+ * resolves any runtime accessor.
+ */
+function loadEngine(coreRoot) {
+  if (engineCache.has(coreRoot)) return engineCache.get(coreRoot);
+  const lib = path.join(coreRoot, 'gsd-core', 'bin', 'lib');
+  const registry = require(path.join(lib, 'capability-registry.cjs'));
+  if (registry && registry.runtimes && !registry.runtimes[RUNTIME]) {
+    registry.runtimes[RUNTIME] = QODER_RUNTIME_DESCRIPTOR;
+  }
+  const engine = Object.freeze({
+    conversion: require(path.join(lib, 'runtime-artifact-conversion.cjs')),
+  });
+  engineCache.set(coreRoot, engine);
+  return engine;
+}
+
+// ── Path prefix ─────────────────────────────────────────────────────────────
+
+/**
+ * Compute the path prefix that replaces `~/.claude/`-style references, through
+ * gsd-core's `computePathPrefix` (single owner of the $HOME/absolute spelling).
+ * Qoder always installs into a config root (traditional) or a plugin cache,
+ * never a project tree, so `isGlobal` is always true.
+ */
+function computePathPrefix({ coreRoot = defaultCoreRoot(), root, platform = process.platform, homedir = os.homedir }) {
+  const { conversion } = loadEngine(coreRoot);
+  return conversion.computePathPrefix({
+    isGlobal: true,
+    isOpencode: false,
+    isWindowsHost: platform === 'win32',
+    resolvedTarget: path.resolve(root).replace(/\\/g, '/'),
+    homeDir: homedir().replace(/\\/g, '/'),
+    localDirName: DIR_NAME,
+  });
+}
+
+// ── Text conversion ─────────────────────────────────────────────────────────
+
+/**
+ * Rewrite a Claude-flavoured markdown/JS body for Qoder.
+ *
+ * The rules come from gsd-core's rewrite engine for the local `qoder`
+ * descriptor: command forms via `transformContentToHyphen`, branding/path
+ * rewrites via `_applyRuntimeRewrites` (`branded-lookahead-own-derived`), and
+ * `@`-reference tilde restoration. Qoder-only leftovers the descriptor does not
+ * model: env var names, the bare `./.claude` relative form, and the quoted
+ * `'.claude'` literal used by hook scripts.
+ */
+function convertClaudeToQoderMarkdown(content, ctx = {}) {
+  const coreRoot = ctx.coreRoot || defaultCoreRoot();
+  const pathPrefix = ctx.pathPrefix || DEFAULT_PATH_PREFIX;
+  const isGlobal = ctx.isGlobal !== false;
+  const { conversion } = loadEngine(coreRoot);
+  let converted = conversion.transformContentToHyphen(content, conversion.readGsdCommandNames());
+  converted = conversion._applyRuntimeRewrites(converted, RUNTIME, pathPrefix, isGlobal);
+  converted = conversion._restoreClaudeGlobalAtRefTilde(converted, pathPrefix, { anchorBare: true });
+  converted = converted.replace(/\.\/\.claude(?![\w-])/g, `./${DIR_NAME}`);
+  converted = converted.replace(/'\.claude'/g, `'${DIR_NAME}'`);
   converted = converted.replace(/\bCLAUDE_CONFIG_DIR\b/g, 'QODER_CONFIG_DIR');
   converted = converted.replace(/\bCLAUDE_PLUGIN_ROOT\b/g, 'QODER_PLUGIN_ROOT');
-  // CLAUDE.md → AGENTS.md
-  converted = converted.replace(/`\.\/CLAUDE\.md`/g, '`AGENTS.md`');
-  converted = converted.replace(/\.\/CLAUDE\.md/g, 'AGENTS.md');
-  converted = converted.replace(/`CLAUDE\.md`/g, '`AGENTS.md`');
-  converted = converted.replace(/\bCLAUDE\.md\b/g, 'AGENTS.md');
-  // Branding
-  converted = converted.replace(/\bClaude Code\b/g, 'Qoder');
   return converted;
 }
 
@@ -66,12 +195,12 @@ function extractField(fmRaw, fieldName) {
  * Project a single agent: sanitise frontmatter to exactly name + description
  * (regression fix — Qoder rejects tools/color/hooks), then convert the body.
  */
-function projectAgent(content) {
+function projectAgent(content, ctx = {}) {
   const { fmRaw, body } = splitFrontmatter(content);
   const name = extractField(fmRaw, 'name');
-  const description = convertClaudeToQoderMarkdown(extractField(fmRaw, 'description'));
+  const description = convertClaudeToQoderMarkdown(extractField(fmRaw, 'description'), ctx);
   const sanitizedFm = `---\nname: ${name}\ndescription: ${description}\n---`;
-  const convertedBody = convertClaudeToQoderMarkdown(body.replace(/^\r?\n+/, ''));
+  const convertedBody = convertClaudeToQoderMarkdown(body.replace(/^\r?\n+/, ''), ctx);
   return { relativePath: `agents/${name}.md`, content: `${sanitizedFm}\n\n${convertedBody}` };
 }
 
@@ -79,15 +208,16 @@ function projectAgent(content) {
  * Project a single skill: convert the entire file (frontmatter + body).
  * Existing name/description are preserved as-is.
  */
-function projectSkill(name, content) {
-  return { relativePath: `skills/${name}/SKILL.md`, content: convertClaudeToQoderMarkdown(content) };
+function projectSkill(name, content, ctx = {}) {
+  return { relativePath: `skills/${name}/SKILL.md`, content: convertClaudeToQoderMarkdown(content, ctx) };
 }
 
 /**
  * Iterate coreRoot's agents and skills, project each, and return a deterministic
  * array of { relativePath, content } artifacts.
  */
-function buildProjectedArtifacts({ coreRoot }) {
+function buildProjectedArtifacts({ coreRoot, pathPrefix = DEFAULT_PATH_PREFIX, isGlobal = true }) {
+  const ctx = { coreRoot, pathPrefix, isGlobal };
   const artifacts = [];
   const agentsDir = path.join(coreRoot, 'agents');
   const skillsDir = path.join(coreRoot, 'skills');
@@ -99,7 +229,7 @@ function buildProjectedArtifacts({ coreRoot }) {
       // as the full definition, so projecting both collides on agents/<name>.md.
       if (entry.endsWith('.compact.md')) continue;
       const content = fs.readFileSync(path.join(agentsDir, entry), 'utf8');
-      artifacts.push(projectAgent(content));
+      artifacts.push(projectAgent(content, ctx));
     }
   }
 
@@ -109,7 +239,7 @@ function buildProjectedArtifacts({ coreRoot }) {
       const skillFile = path.join(skillsDir, entry, 'SKILL.md');
       if (!fs.existsSync(skillFile)) continue;
       const content = fs.readFileSync(skillFile, 'utf8');
-      artifacts.push(projectSkill(entry, content));
+      artifacts.push(projectSkill(entry, content, ctx));
     }
   }
 
@@ -295,12 +425,15 @@ function discoverHookScripts({ coreRoot }) {
  * Shipping an entry script without its hooks/lib/ closure produces
  * MODULE_NOT_FOUND the first time a hook fires.
  */
-function buildHookArtifacts({ coreRoot }) {
+function buildHookArtifacts({ coreRoot, pathPrefix = DEFAULT_PATH_PREFIX, isGlobal = true }) {
   const hooksDir = path.join(coreRoot, 'hooks');
   const { scripts } = discoverHookScripts({ coreRoot });
   return scripts.map((rel) => ({
     relativePath: `hooks/${rel}`,
-    content: convertClaudeToQoderMarkdown(fs.readFileSync(path.join(hooksDir, rel), 'utf8')),
+    content: convertClaudeToQoderMarkdown(
+      fs.readFileSync(path.join(hooksDir, rel), 'utf8'),
+      { coreRoot, pathPrefix, isGlobal },
+    ),
   }));
 }
 
@@ -316,24 +449,24 @@ function buildHookArtifacts({ coreRoot }) {
  * Claude-only frontmatter keys (allowed-tools, effort, requires, argument-hint)
  * are dropped, mirroring the agent sanitisation policy.
  */
-function projectCommand(stem, content) {
+function projectCommand(stem, content, ctx = {}) {
   const { fmRaw, body } = splitFrontmatter(content);
   const name = `gsd-${stem}`;
-  const description = convertClaudeToQoderMarkdown(extractField(fmRaw, 'description'));
+  const description = convertClaudeToQoderMarkdown(extractField(fmRaw, 'description'), ctx);
   const sanitizedFm = `---\nname: ${name}\ndescription: ${description}\n---`;
-  const convertedBody = convertClaudeToQoderMarkdown(body.replace(/^\r?\n+/, ''));
+  const convertedBody = convertClaudeToQoderMarkdown(body.replace(/^\r?\n+/, ''), ctx);
   return { relativePath: `commands/${name}.md`, content: `${sanitizedFm}\n\n${convertedBody}` };
 }
 
 /** Iterate <coreRoot>/commands/gsd and project every .md into a Qoder command. */
-function buildCommandArtifacts({ coreRoot }) {
+function buildCommandArtifacts({ coreRoot, pathPrefix = DEFAULT_PATH_PREFIX, isGlobal = true }) {
   const commandsDir = path.join(coreRoot, 'commands', 'gsd');
   if (!fs.existsSync(commandsDir)) return [];
   const artifacts = [];
   for (const entry of fs.readdirSync(commandsDir).sort()) {
     if (!entry.endsWith('.md')) continue;
     const content = fs.readFileSync(path.join(commandsDir, entry), 'utf8');
-    artifacts.push(projectCommand(entry.slice(0, -'.md'.length), content));
+    artifacts.push(projectCommand(entry.slice(0, -'.md'.length), content, { coreRoot, pathPrefix, isGlobal }));
   }
   return artifacts;
 }
@@ -456,6 +589,38 @@ function discoverPackageScripts({ coreRoot }) {
 }
 
 /**
+ * gsd-core ships no `qoder` runtime descriptor. Appending the local descriptor
+ * to the bundled registry keeps every runtime accessor honest — `getDirName`,
+ * `getGlobalConfigDir`, `getProjectInstructionFile`, command-style lookups and
+ * the rewrite engine's `hostBehaviors` — instead of throwing UnknownRuntimeError
+ * or falling back to Claude. Appended at load time so a gsd-core upgrade that
+ * reshapes the registry still degrades to its unknown-runtime path.
+ */
+function qoderRuntimeRegistration() {
+  return `\n// gsd-qoder: local runtime registration (gsd-core ships no qoder descriptor).\n`
+    + 'try {\n'
+    + `  if (module.exports && module.exports.runtimes && !module.exports.runtimes[${JSON.stringify(RUNTIME)}]) {\n`
+    + `    module.exports.runtimes[${JSON.stringify(RUNTIME)}] = ${JSON.stringify(QODER_RUNTIME_DESCRIPTOR)};\n`
+    + '  }\n'
+    + '} catch (err) {}\n';
+}
+
+/** Patch the two engine modules whose static lookup tables predate the local registration. */
+function patchEngineRuntime(content, relativePath) {
+  if (relativePath === 'bin/lib/model-catalog.cjs') {
+    return `${content}\ntry { exports.KNOWN_RUNTIMES.add(${JSON.stringify(RUNTIME)}); } catch (err) {}\n`;
+  }
+  if (relativePath !== 'bin/lib/runtime-name-policy.cjs') return content;
+  let out = content;
+  out = out.replace("const RUNTIME_LABELS = {\n", `const RUNTIME_LABELS = {\n    ${RUNTIME}: 'Qoder',\n`);
+  out = out.replace(
+    'const GLOBAL_CONFIG_HOME_FRAGMENTS = {\n',
+    `const GLOBAL_CONFIG_HOME_FRAGMENTS = {\n    ${RUNTIME}: "'${DIR_NAME}'",\n`,
+  );
+  return out;
+}
+
+/**
  * Recursively bundle the gsd-core/ runtime directory (bin, references,
  * workflows, contexts, templates) into artifacts. The engine has to travel with
  * the projection: every projected skill opens with a `gsd_run` shim that
@@ -466,18 +631,20 @@ function discoverPackageScripts({ coreRoot }) {
  * at runtime (see discoverPackageScripts) — they sit outside gsd-core/ and
  * would otherwise dangle.
  *
- * All text files get the full Claude → Qoder conversion: sources contain
- * runtime-read references like `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` that must
- * become `QODER_CONFIG_DIR` / `.qoder` for the installed tree to resolve.
+ * Markdown gets the engine's Qoder conversion; engine code ships verbatim
+ * (with the local runtime descriptor appended to capability-registry.cjs and
+ * the static runtime tables patched) — rewriting engine code would corrupt the
+ * converters and descriptors it holds for other runtimes.
  *
- * @param {{ coreRoot: string, transform?: (content: string) => string }} opts
+ * @param {{ coreRoot: string, pathPrefix?: string, isGlobal?: boolean, transform?: (content: string) => string }} opts
  *   `transform` post-processes each file (the plugin builder rewrites config-dir
  *   paths to `${QODER_PLUGIN_ROOT}`).
  * @returns {Array<{ relativePath: string, content: string }>}
  */
-function buildGsdCoreArtifacts({ coreRoot, transform }) {
+function buildGsdCoreArtifacts({ coreRoot, pathPrefix = DEFAULT_PATH_PREFIX, isGlobal = true, transform }) {
   const gsdCoreDir = path.join(coreRoot, 'gsd-core');
   if (!fs.existsSync(gsdCoreDir)) return [];
+  const ctx = { coreRoot, pathPrefix, isGlobal };
   const artifacts = [];
   const walk = (dir) => {
     const entries = fs.readdirSync(dir, { withFileTypes: true })
@@ -491,7 +658,14 @@ function buildGsdCoreArtifacts({ coreRoot, transform }) {
       const rel = path.relative(gsdCoreDir, full).split(path.sep).join('/');
       if (!GSD_CORE_TEXT_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
         && !GSD_CORE_BARE_TEXT_FILES.has(rel)) continue;
-      let content = convertClaudeToQoderMarkdown(fs.readFileSync(full, 'utf8'));
+      let content = fs.readFileSync(full, 'utf8');
+      if (entry.name.endsWith('.md')) {
+        content = convertClaudeToQoderMarkdown(content, ctx);
+      } else if (rel === 'bin/lib/capability-registry.cjs') {
+        content = `${content}${qoderRuntimeRegistration()}`;
+      } else {
+        content = patchEngineRuntime(content, rel);
+      }
       if (typeof transform === 'function') content = transform(content);
       artifacts.push({
         relativePath: path.join('gsd-core', rel).split(path.sep).join('/'),
@@ -513,9 +687,11 @@ function buildGsdCoreArtifacts({ coreRoot, transform }) {
     }
   }
 
+  // Package-root scripts ship verbatim: the engine resolves the qoder runtime
+  // through its registry, so its code must not be rewritten.
   const scriptsDir = path.join(coreRoot, 'scripts');
   for (const rel of discoverPackageScripts({ coreRoot })) {
-    let content = convertClaudeToQoderMarkdown(fs.readFileSync(path.join(scriptsDir, rel), 'utf8'));
+    let content = fs.readFileSync(path.join(scriptsDir, rel), 'utf8');
     if (typeof transform === 'function') content = transform(content);
     artifacts.push({ relativePath: `scripts/${rel}`, content });
   }
@@ -558,6 +734,11 @@ function buildHooksConfig({ coreRoot, targetRoot }) {
 }
 
 module.exports = Object.freeze({
+  RUNTIME,
+  DIR_NAME,
+  QODER_RUNTIME_DESCRIPTOR,
+  loadEngine,
+  computePathPrefix,
   convertClaudeToQoderMarkdown,
   splitFrontmatter,
   extractField,
